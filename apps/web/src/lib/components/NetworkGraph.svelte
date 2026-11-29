@@ -3,6 +3,8 @@
 
 	let { scene, onaction }: { scene: Scene; onaction: (action: GraphAction) => void } = $props();
 
+	const origin = $derived(scene.nodes.find((node) => node.kind === 'self') ?? { x: 0, y: 0 });
+
 	function fire(action: GraphAction, event: MouseEvent | KeyboardEvent) {
 		event.stopPropagation();
 		onaction(action);
@@ -10,6 +12,23 @@
 
 	function onkey(action: GraphAction, event: KeyboardEvent) {
 		if (event.key === 'Enter' || event.key === ' ') fire(action, event);
+	}
+
+	function away(node: SceneNode, dist: number) {
+		const dx = node.x - origin.x;
+		const dy = node.y - origin.y;
+		const len = Math.hypot(dx, dy) || 1;
+		return {
+			x: node.x + (dx / len) * dist,
+			y: node.y + (dy / len) * dist,
+			anchor: (Math.abs(dx) < 10 ? 'middle' : dx > 0 ? 'start' : 'end') as
+				'start' | 'middle' | 'end'
+		};
+	}
+
+	function shortName(label: string): string {
+		const head = label.split('…')[0] ?? label;
+		return head.length > 6 ? head.slice(0, 6) : head;
 	}
 
 	function nodeClass(node: SceneNode): string {
@@ -34,7 +53,7 @@
 	class="graph"
 	viewBox="0 0 {scene.width} {scene.height}"
 	role="img"
-	aria-label="Our channels, and any friend edges you have opened. A plus is not loaded yet."
+	aria-label="Our channels and the first friend-of-a-friend ring. A plus opens the next hop. The drawing stops at hop 3."
 >
 	{#each scene.edges as edge (edge.key)}
 		<line
@@ -53,9 +72,13 @@
 		{#if node.kind === 'self'}
 			<circle cx={node.x} cy={node.y} r="28" />
 			<text class="name" x={node.x} y={node.y + 46} text-anchor="middle">{node.label}</text>
-		{:else if node.kind === 'peer' || node.kind === 'far'}
-			<circle cx={node.x} cy={node.y} r={node.kind === 'peer' ? 16 : 13} />
+		{:else if node.kind === 'peer'}
+			<circle cx={node.x} cy={node.y} r="16" />
 			<text class="name" x={node.x} y={node.y + 28} text-anchor="middle">{node.label}</text>
+		{:else if node.kind === 'far'}
+			{@const at = away(node, 18)}
+			<circle cx={node.x} cy={node.y} r="13" />
+			<text class="name" x={at.x} y={at.y} text-anchor={at.anchor}>{shortName(node.label)}</text>
 		{:else if node.kind === 'ghost'}
 			<circle cx={node.x} cy={node.y} r="11" />
 		{:else}
@@ -112,6 +135,7 @@
 		fill: var(--muted);
 		font-size: 11px;
 		font-family: var(--font-sans);
+		pointer-events: none;
 	}
 	.node.self .name {
 		fill: var(--ink);
