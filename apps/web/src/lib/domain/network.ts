@@ -62,8 +62,11 @@ export function placePeers(edges: EgoEdge[], cx: number, cy: number, radius: num
 	});
 }
 
-/** How many of a node's public channels to pull in on one click. The rest stay unloaded. */
-export const EXPANSION_PAGE = 8;
+/** How many of a node's public channels to draw in one hop. The rest stay unloaded. */
+export const EXPANSION_PAGE = 6;
+
+/** Self is hop 0, a friend is hop 1, their friend is hop 2. The drawing stops at this hop. */
+export const MAX_HOP = 3;
 
 export interface ChannelEnds {
 	nodeOne: string;
@@ -111,6 +114,8 @@ export interface SceneNode {
 	nodeId?: string;
 	ownerId?: string;
 	scid?: bigint;
+	/** Distance from us. Absent on marks that are not nodes. */
+	hop?: number;
 	visibility?: Visibility;
 }
 
@@ -159,7 +164,7 @@ function fromCenter(at: Point, dist: number): Point {
 
 function fanPoint(at: Point, index: number, count: number, dist: number): Point {
 	const base = Math.hypot(at.x, at.y) < 1 ? -Math.PI / 2 : Math.atan2(at.y, at.x);
-	const spread = Math.min(Math.PI * 0.9, Math.max(0.45, 0.34 * Math.max(0, count - 1)));
+	const spread = Math.min(1.4, Math.max(0.45, 0.28 * Math.max(0, count - 1)));
 	const t = count <= 1 ? 0 : index / (count - 1) - 0.5;
 	const angle = base + t * spread;
 	return { x: at.x + dist * Math.cos(angle), y: at.y + dist * Math.sin(angle) };
@@ -178,6 +183,7 @@ export function layoutScene(input: LayoutInput): Scene {
 	const placed = new Map<string, Point>();
 	const visibility = new Map<string, Visibility>();
 
+	const hopOf = new Map<string, number>();
 	nodes.push({
 		key: 'self',
 		kind: 'self',
@@ -185,9 +191,11 @@ export function layoutScene(input: LayoutInput): Scene {
 		y: 0,
 		label: input.selfLabel,
 		title: input.selfLabel,
-		nodeId: selfId
+		nodeId: selfId,
+		hop: 0
 	});
 	placed.set(selfId, { x: 0, y: 0 });
+	hopOf.set(selfId, 0);
 
 	for (const peer of peers) {
 		const id = peer.id.toLowerCase();
@@ -200,9 +208,11 @@ export function layoutScene(input: LayoutInput): Scene {
 			label: input.label(peer.id),
 			title: peer.id,
 			nodeId: id,
-			visibility: peer.visibility
+			visibility: peer.visibility,
+			hop: 1
 		});
 		placed.set(id, { x: peer.x, y: peer.y });
+		hopOf.set(id, 1);
 		visibility.set(id, peer.visibility);
 	}
 
@@ -223,8 +233,8 @@ export function layoutScene(input: LayoutInput): Scene {
 	let island = 0;
 	for (const pulled of input.pulled ?? []) {
 		const [a, b] = [pulled.ends[0].toLowerCase(), pulled.ends[1].toLowerCase()];
-		island = placeEnd(a, b, island, selfId, placed, nodes, input.label);
-		island = placeEnd(b, a, island, selfId, placed, nodes, input.label);
+		island = placeEnd(a, b, island, selfId, placed, nodes, hopOf, input.label);
+		island = placeEnd(b, a, island, selfId, placed, nodes, hopOf, input.label);
 		const pa = placed.get(a);
 		const pb = placed.get(b);
 		if (!pa || !pb) continue;
@@ -245,8 +255,9 @@ export function layoutScene(input: LayoutInput): Scene {
 		if (seen.has(ownerId)) continue;
 		seen.add(ownerId);
 		const at = placed.get(ownerId);
-		if (!at) continue;
-		attach(ownerId, at, input, nodes, edges, placed, pending);
+		const hop = hopOf.get(ownerId) ?? 1;
+		if (!at || hop >= MAX_HOP) continue;
+		attach(ownerId, at, hop, input, nodes, edges, placed, hopOf, pending);
 	}
 
 	return fit(nodes, edges);
@@ -259,6 +270,7 @@ function placeEnd(
 	selfId: string,
 	placed: Map<string, Point>,
 	nodes: SceneNode[],
+	hopOf: Map<string, number>,
 	label: (id: string) => string
 ): number {
 	if (placed.has(id) || id === selfId) return island;
@@ -266,6 +278,7 @@ function placeEnd(
 	const at = other
 		? fromCenter(other, 96)
 		: { x: island % 2 === 0 ? -80 : 80, y: 250 + Math.floor(island / 2) * 56 };
+	const hop = Math.min(MAX_HOP, (hopOf.get(otherId) ?? 1) + 1);
 	nodes.push({
 		key: `far:${id}`,
 		kind: 'far',
@@ -273,24 +286,29 @@ function placeEnd(
 		y: at.y,
 		label: label(id),
 		title: id,
-		nodeId: id
+		nodeId: id,
+		hop
 	});
 	placed.set(id, at);
+	hopOf.set(id, hop);
 	return other ? island : island + 1;
 }
 
 function attach(
 	ownerId: string,
 	at: Point,
+	hop: number,
 	input: LayoutInput,
 	nodes: SceneNode[],
 	edges: SceneEdge[],
 	placed: Map<string, Point>,
+	hopOf: Map<string, number>,
 	pending: string[]
 ) {
 	const expansion = input.expansions[ownerId];
 	if (!expansion || expansion.status === 'loading' || expansion.status === 'error') {
 		const badge = { x: at.x + 18, y: at.y - 18 };
+		const next = hop + 1;
 		nodes.push({
 			key: `unloaded:${ownerId}`,
 			kind: 'unloaded',
@@ -302,7 +320,9 @@ function attach(
 					? 'Loading public edges'
 					: expansion?.status === 'error'
 						? 'Could not load public edges. Click to try again.'
-						: 'Public edges are not loaded',
+						: next >= MAX_HOP
+							? `Open hop ${next}. The drawing stops there.`
+							: `Open hop ${next}. Public edges are not loaded.`,
 			ownerId
 		});
 		return;
@@ -322,7 +342,7 @@ function attach(
 	}
 
 	const visible = scids.slice(0, expansion.shown);
-	const fanR = visible.length > 4 ? 118 : 86;
+	const fanR = visible.length > 4 ? 150 : 96;
 	visible.forEach((scid, index) => {
 		const key = scidKey(scid);
 		const farId = expansion.resolved[key]?.toLowerCase();
@@ -340,17 +360,20 @@ function attach(
 		}
 		const spot = fanPoint(at, index, visible.length, fanR);
 		if (farId) {
+			const nextHop = hop + 1;
 			nodes.push({
 				key: `far:${farId}`,
 				kind: 'far',
 				x: spot.x,
 				y: spot.y,
 				label: input.label(farId),
-				title: farId,
-				nodeId: farId
+				title: nextHop >= MAX_HOP ? `Hop ${nextHop}. The drawing stops here.` : farId,
+				nodeId: farId,
+				hop: nextHop
 			});
 			placed.set(farId, spot);
-			pending.push(farId);
+			hopOf.set(farId, nextHop);
+			if (nextHop < MAX_HOP) pending.push(farId);
 			edges.push({
 				key: `pub:${ownerId}:${key}`,
 				x1: at.x,
@@ -383,7 +406,7 @@ function attach(
 
 	const hidden = hiddenCount(scids.length, expansion.shown);
 	if (hidden > 0) {
-		const more = fromCenter(at, fanR + 48);
+		const more = fromCenter(at, fanR + 72);
 		nodes.push({
 			key: `more:${ownerId}`,
 			kind: 'more',

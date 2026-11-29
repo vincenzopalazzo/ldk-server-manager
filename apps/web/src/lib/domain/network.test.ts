@@ -127,6 +127,18 @@ describe('lazy neighborhood', () => {
 		expect(scene.nodes.filter((node) => node.kind === 'ghost')).toHaveLength(8);
 	});
 
+	it('stops at hop 3, so the next node is not drawn and has no plus', () => {
+		const scene = sceneFor({
+			'02aa': { status: 'ready', scids: [9n], resolved: { '9': '03cc' }, shown: 1 },
+			'03cc': { status: 'ready', scids: [11n], resolved: { '11': '04dd' }, shown: 1 },
+			'04dd': { status: 'ready', scids: [12n], resolved: { '12': '05ee' }, shown: 1 }
+		});
+		expect(scene.nodes.find((node) => node.nodeId === '03cc')?.hop).toBe(2);
+		expect(scene.nodes.find((node) => node.nodeId === '04dd')?.hop).toBe(3);
+		expect(scene.nodes.some((node) => node.nodeId === '05ee')).toBe(false);
+		expect(scene.nodes.some((node) => node.ownerId === '04dd')).toBe(false);
+	});
+
 	it('pulls an opened gossip channel in without inventing a second copy of a friend', () => {
 		const scene = sceneFor({}, [{ scid: 7n, ends: ['02aa', '03dd'] }]);
 		expect(scene.nodes.filter((node) => node.nodeId === '02aa')).toHaveLength(1);

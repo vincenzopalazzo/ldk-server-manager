@@ -68,6 +68,10 @@
 	);
 	const graphHidden = $derived(hiddenCount(graphIds.length, graphCloud.shown));
 
+	$effect(() => {
+		for (const id of new Set(edges.map((edge) => edge.peerId.toLowerCase()))) void loadEdges(id);
+	});
+
 	function edgesTo(peerId: string): EgoEdge[] {
 		return edges.filter((edge) => edge.peerId.toLowerCase() === peerId.toLowerCase());
 	}
@@ -356,8 +360,8 @@
 			<span><i class="swatch unloaded"></i> Not loaded</span>
 		</div>
 		<p class="hint">
-			A + is that node's other public edges. They stay unloaded until you open them. The block under
-			the drawing is the rest of the gossip graph, also not loaded.
+			Friends of our friends are drawn. A + opens the next hop, and the drawing stops at hop 3. The
+			gossip graph below is not loaded.
 		</p>
 		{#if channels.loading && !channels.data}
 			<div class="empty">Loading channels…</div>
