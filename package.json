@@ -11,6 +11,7 @@
     "lint": "pnpm -r lint",
     "format": "pnpm -r format",
     "test": "pnpm --filter @ldk-server-manager/client test && pnpm --filter web exec vitest --run --project server",
+    "qa": "sh ./scripts/qa.sh",
     "generate": "pnpm --filter @ldk-server-manager/client generate",
     "ci": "pnpm run check && pnpm run lint && pnpm run test && pnpm run build",
     "deploy": "pnpm run build && pnpm --filter web exec wrangler pages deploy"
