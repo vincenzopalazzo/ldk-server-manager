@@ -6,7 +6,7 @@
 </script>
 
 {#snippet inlines(nodes: Inline[])}
-	{#each nodes as node}
+	{#each nodes as node, i (i)}
 		{#if node.type === 'text'}
 			{node.text}
 		{:else if node.type === 'strong'}
@@ -16,6 +16,7 @@
 		{:else if node.type === 'code'}
 			<code>{node.text}</code>
 		{:else if node.type === 'link'}
+			<!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- http(s) only, checked by safeHref -->
 			<a href={node.href} target="_blank" rel="noopener noreferrer"
 				>{@render inlines(node.children)}</a
 			>
@@ -24,10 +25,10 @@
 {/snippet}
 
 <div class="md">
-	{#each blocks as block}
+	{#each blocks as block, bi (bi)}
 		{#if block.type === 'p'}
 			<p>
-				{#each block.lines as line, i}
+				{#each block.lines as line, i (i)}
 					{#if i > 0}<br />{/if}
 					{@render inlines(line)}
 				{/each}
@@ -40,13 +41,13 @@
 			{/if}
 		{:else if block.type === 'ul'}
 			<ul>
-				{#each block.items as item}
+				{#each block.items as item, i (i)}
 					<li>{@render inlines(item)}</li>
 				{/each}
 			</ul>
 		{:else if block.type === 'ol'}
 			<ol>
-				{#each block.items as item}
+				{#each block.items as item, i (i)}
 					<li>{@render inlines(item)}</li>
 				{/each}
 			</ol>
