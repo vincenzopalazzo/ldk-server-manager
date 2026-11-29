@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
 	import { Button, Dot, Drawer, Input } from '@ldk-server-manager/ui';
+	import Markdown from '$lib/components/Markdown.svelte';
 	import { ui } from '$lib/state/ui.svelte';
 	import { chat } from '$lib/assistant/chat.svelte';
 	import { assistantConfig } from '$lib/assistant/config.svelte';
@@ -106,7 +107,13 @@
 
 	<div class="body" bind:this={body}>
 		{#each chat.messages as m, i (i)}
-			<div class="msg" class:user={m.role === 'user'}>{m.text}</div>
+			<div class="msg" class:user={m.role === 'user'}>
+				{#if m.role === 'user'}
+					{m.text}
+				{:else}
+					<Markdown text={m.text} />
+				{/if}
+			</div>
 		{/each}
 
 		{#if chat.pending}
@@ -174,7 +181,6 @@
 		padding: 10px 14px;
 		font-size: 13px;
 		line-height: 1.55;
-		white-space: pre-wrap;
 		word-break: break-word;
 	}
 	.msg.user {
@@ -182,6 +188,7 @@
 		background: var(--head);
 		color: var(--headink);
 		border-radius: 12px 12px 4px 12px;
+		white-space: pre-wrap;
 	}
 	.thinking {
 		padding: 10px 16px;
