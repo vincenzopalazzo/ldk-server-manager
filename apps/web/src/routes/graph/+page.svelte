@@ -1,15 +1,27 @@
 <script lang="ts">
+	import { SvelteSet } from 'svelte/reactivity';
 	import { Button, Caption, Card, Input, KV, StatCard } from '@ldk-server-manager/ui';
 	import NetworkGraph from '$lib/components/NetworkGraph.svelte';
 	import { requireClient } from '$lib/api/client.svelte';
-	import { egoEdges, visibilityCounts, type EgoEdge } from '$lib/domain/network';
+	import {
+		EXPANSION_PAGE,
+		egoEdges,
+		hiddenCount,
+		layoutScene,
+		otherEnd,
+		scidKey,
+		visibilityCounts,
+		type EgoEdge,
+		type Expansion,
+		type GraphAction
+	} from '$lib/domain/network';
 	import { aliases } from '$lib/state/aliases.svelte';
 	import { graphChannelCount, graphNodeCount } from '$lib/state/graph.svelte';
 	import { channels, nodeInfo } from '$lib/state/node.svelte';
 	import { prefs } from '$lib/state/prefs.svelte';
-	import { describeError } from '$lib/state/resource.svelte';
+	import { describeError, retryTransient } from '$lib/state/resource.svelte';
 	import { relativeTime, truncateId } from '$lib/utils/format';
-	import { isScid, parseScid } from '$lib/utils/scid';
+	import { formatScid, isScid, parseScid } from '$lib/utils/scid';
 
 	interface Result {
 		type: string;
@@ -21,6 +33,16 @@
 	let query = $state('');
 	let result = $state<Result | null>(null);
 	let busy = $state(false);
+	let expansions = $state<Record<string, Expansion>>({});
+	/** Channel ids from an explicit load. Not drawn, and not deeply tracked: the list can be tens of thousands. */
+	let graphIds = $state.raw<bigint[]>([]);
+	let graphCloud = $state<{
+		status: 'idle' | 'loading' | 'ready' | 'error';
+		shown: number;
+		opened: Record<string, [string, string]>;
+		error?: string;
+	}>({ status: 'idle', shown: 0, opened: {} });
+	const inflight = new SvelteSet<string>();
 
 	$effect(() => {
 		if (graphNodeCount.isEmpty && !graphNodeCount.loading) void graphNodeCount.refresh();
@@ -31,6 +53,20 @@
 
 	const edges = $derived(egoEdges(channels.data ?? []));
 	const ours = $derived(visibilityCounts(edges));
+	const pulled = $derived(
+		Object.entries(graphCloud.opened).map(([key, ends]) => ({ scid: BigInt(key), ends }))
+	);
+	const scene = $derived(
+		layoutScene({
+			selfId: nodeInfo.data?.nodeId ?? '',
+			selfLabel: nodeInfo.data?.nodeAlias?.trim() || 'This node',
+			edges,
+			expansions,
+			pulled,
+			label: (id) => aliases.get(id)
+		})
+	);
+	const graphHidden = $derived(hiddenCount(graphIds.length, graphCloud.shown));
 
 	function edgesTo(peerId: string): EgoEdge[] {
 		return edges.filter((edge) => edge.peerId.toLowerCase() === peerId.toLowerCase());
@@ -136,6 +172,163 @@
 		}
 	}
 
+	async function mapPool<T>(items: T[], limit: number, fn: (item: T) => Promise<void>) {
+		let next = 0;
+		async function worker() {
+			while (next < items.length) {
+				const item = items[next++];
+				await fn(item);
+			}
+		}
+		await Promise.all(Array.from({ length: Math.min(limit, items.length) }, () => worker()));
+	}
+
+	async function farEnd(ownerId: string, scid: bigint): Promise<string | null> {
+		try {
+			const res = await retryTransient(() =>
+				requireClient().api.graphGetChannel({ shortChannelId: scid })
+			);
+			return res.channel ? otherEnd(res.channel, ownerId).toLowerCase() : null;
+		} catch {
+			return null;
+		}
+	}
+
+	async function loadEdges(nodeId: string) {
+		const id = nodeId.toLowerCase();
+		const current = expansions[id];
+		if (
+			current?.status === 'loading' ||
+			current?.status === 'ready' ||
+			current?.status === 'missing'
+		) {
+			return;
+		}
+		const guard = `edges:${id}`;
+		if (inflight.has(guard)) return;
+		inflight.add(guard);
+		expansions = { ...expansions, [id]: { status: 'loading', resolved: {}, shown: 0 } };
+		try {
+			const res = await retryTransient(() => requireClient().api.graphGetNode({ nodeId: id }));
+			const scids = res.node?.channels ?? [];
+			if (!res.node) {
+				expansions = {
+					...expansions,
+					[id]: { status: 'missing', resolved: {}, shown: 0, scids: [] }
+				};
+				return;
+			}
+			const shown = Math.min(EXPANSION_PAGE, scids.length);
+			const resolved: Record<string, string> = {};
+			await mapPool(scids.slice(0, shown), 4, async (scid) => {
+				const far = await farEnd(id, scid);
+				if (far) resolved[scidKey(scid)] = far;
+			});
+			expansions = { ...expansions, [id]: { status: 'ready', scids, resolved, shown } };
+		} catch (e) {
+			expansions = { ...expansions, [id]: { status: 'error', resolved: {}, shown: 0 } };
+			result = {
+				type: 'error',
+				title: 'Could not load public edges',
+				sub: describeError(e),
+				facts: []
+			};
+		} finally {
+			inflight.delete(guard);
+		}
+	}
+
+	async function showMore(nodeId: string) {
+		const id = nodeId.toLowerCase();
+		const exp = expansions[id];
+		if (!exp?.scids || exp.status !== 'ready') return;
+		const guard = `more:${id}`;
+		if (inflight.has(guard)) return;
+		inflight.add(guard);
+		try {
+			const next = Math.min(exp.scids.length, exp.shown + EXPANSION_PAGE);
+			const added: Record<string, string> = {};
+			await mapPool(exp.scids.slice(exp.shown, next), 4, async (scid) => {
+				const far = await farEnd(id, scid);
+				if (far) added[scidKey(scid)] = far;
+			});
+			const current = expansions[id];
+			if (!current) return;
+			expansions = {
+				...expansions,
+				[id]: { ...current, shown: next, resolved: { ...current.resolved, ...added } }
+			};
+		} finally {
+			inflight.delete(guard);
+		}
+	}
+
+	async function resolveEdge(ownerId: string, scid: bigint) {
+		const id = ownerId.toLowerCase();
+		const key = scidKey(scid);
+		if (expansions[id]?.resolved[key]) return;
+		const far = await farEnd(id, scid);
+		if (!far) return;
+		const current = expansions[id];
+		if (!current) return;
+		expansions = {
+			...expansions,
+			[id]: { ...current, resolved: { ...current.resolved, [key]: far } }
+		};
+	}
+
+	async function loadGraph() {
+		if (graphCloud.status === 'loading' || graphCloud.status === 'ready') return;
+		graphCloud = { ...graphCloud, status: 'loading', error: undefined };
+		try {
+			const res = await retryTransient(() => requireClient().api.graphListChannels());
+			graphIds = res.shortChannelIds;
+			graphCloud = {
+				status: 'ready',
+				shown: Math.min(EXPANSION_PAGE, graphIds.length),
+				opened: {}
+			};
+		} catch (e) {
+			graphCloud = { ...graphCloud, status: 'error', error: describeError(e) };
+		}
+	}
+
+	async function openGraphChannel(scid: bigint) {
+		const key = scidKey(scid);
+		if (graphCloud.opened[key]) return;
+		try {
+			const res = await retryTransient(() =>
+				requireClient().api.graphGetChannel({ shortChannelId: scid })
+			);
+			if (!res.channel) return;
+			graphCloud = {
+				...graphCloud,
+				opened: {
+					...graphCloud.opened,
+					[key]: [res.channel.nodeOne.toLowerCase(), res.channel.nodeTwo.toLowerCase()]
+				}
+			};
+		} catch (e) {
+			result = {
+				type: 'error',
+				title: 'Could not open that channel',
+				sub: describeError(e),
+				facts: []
+			};
+		}
+	}
+
+	function onGraph(action: GraphAction) {
+		if (action.type === 'lookup') {
+			query = action.nodeId;
+			void search();
+			return;
+		}
+		if (action.type === 'load-edges') void loadEdges(action.nodeId);
+		else if (action.type === 'resolve') void resolveEdge(action.ownerId, action.scid);
+		else if (action.type === 'more') void showMore(action.ownerId);
+	}
+
 	const notFound = (): Result => ({
 		type: 'not found',
 		title: 'No match in graph',
@@ -160,19 +353,61 @@
 		<div class="legend">
 			<span><i class="swatch public"></i> Public · announced</span>
 			<span><i class="swatch private"></i> Private · internal</span>
+			<span><i class="swatch unloaded"></i> Not loaded</span>
 		</div>
-		{#if edges.length}
-			<NetworkGraph
-				selfLabel={nodeInfo.data?.nodeAlias?.trim() || 'This node'}
-				{edges}
-				label={(id) => aliases.get(id)}
-				onselect={(id) => {
-					query = id;
-					void search();
-				}}
-			/>
+		<p class="hint">
+			A + is that node's other public edges. They stay unloaded until you open them. The block under
+			the drawing is the rest of the gossip graph, also not loaded.
+		</p>
+		{#if channels.loading && !channels.data}
+			<div class="empty">Loading channels…</div>
 		{:else}
-			<div class="empty">{channels.loading ? 'Loading channels…' : 'No channels yet.'}</div>
+			<NetworkGraph {scene} onaction={onGraph} />
+		{/if}
+		<div class="cloud">
+			<div>
+				<div class="cloud-k">Public graph</div>
+				<div class="cloud-v">
+					{#if graphCloud.status === 'loading'}
+						Loading channel ids…
+					{:else if graphCloud.status === 'error'}
+						{graphCloud.error}
+					{:else if graphCloud.status === 'ready'}
+						{graphIds.length.toLocaleString('en-US')} channels. An end is not loaded until you open it.
+					{:else if graphChannelCount.data !== undefined}
+						{graphChannelCount.data.toLocaleString('en-US')} channels · not loaded
+					{:else}
+						Not loaded
+					{/if}
+				</div>
+			</div>
+			{#if graphCloud.status === 'idle' || graphCloud.status === 'error'}
+				<Button variant="outline" size="sm" onclick={loadGraph}>Load</Button>
+			{/if}
+		</div>
+		{#if graphCloud.status === 'ready'}
+			<div class="ghost-row">
+				{#each graphIds.slice(0, graphCloud.shown) as scid (scidKey(scid))}
+					<button
+						class="ghost-chip"
+						class:opened={graphCloud.opened[scidKey(scid)]}
+						onclick={() => openGraphChannel(scid)}
+					>
+						{formatScid(scid)}
+						<span>{graphCloud.opened[scidKey(scid)] ? 'in the drawing' : 'not loaded'}</span>
+					</button>
+				{/each}
+				{#if graphHidden > 0}
+					<button
+						class="ghost-chip more"
+						onclick={() =>
+							(graphCloud.shown = Math.min(graphIds.length, graphCloud.shown + EXPANSION_PAGE))}
+					>
+						+{Math.min(graphHidden, EXPANSION_PAGE).toLocaleString('en-US')}
+						<span>{graphHidden.toLocaleString('en-US')} not loaded</span>
+					</button>
+				{/if}
+			</div>
 		{/if}
 	</Card>
 	<Card padding="16px 20px">
@@ -257,6 +492,60 @@
 	.swatch.private {
 		border-top-color: var(--amber);
 		border-top-style: dashed;
+	}
+	.swatch.unloaded {
+		border-top-color: var(--muted);
+		border-top-style: dashed;
+	}
+	.hint {
+		margin: 6px 8px 0;
+		font-size: 12px;
+		color: var(--muted);
+	}
+	.cloud {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 12px;
+		margin: 8px 8px 0;
+		padding: 10px 12px;
+		border: 1px dashed var(--border);
+		border-radius: 10px;
+	}
+	.cloud-k {
+		font-size: 12px;
+		font-weight: 600;
+	}
+	.cloud-v {
+		font-size: 12px;
+		color: var(--muted);
+		margin-top: 2px;
+	}
+	.ghost-row {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 8px;
+		padding: 8px 8px 0;
+	}
+	.ghost-chip {
+		border: 1px dashed var(--border);
+		background: transparent;
+		color: var(--muted);
+		font-family: var(--font-mono);
+		font-size: 11px;
+		padding: 6px 8px;
+		border-radius: 8px;
+		cursor: pointer;
+		text-align: left;
+	}
+	.ghost-chip span {
+		display: block;
+		font-family: var(--font-sans);
+		font-size: 10px;
+	}
+	.ghost-chip.opened {
+		border-style: solid;
+		color: var(--ink);
 	}
 	.empty {
 		padding: 28px 12px;
