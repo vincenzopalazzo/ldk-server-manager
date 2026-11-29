@@ -1,8 +1,11 @@
 <script lang="ts">
 	import { Button, Caption, Card, Input, KV, StatCard } from '@ldk-server-manager/ui';
+	import NetworkGraph from '$lib/components/NetworkGraph.svelte';
 	import { requireClient } from '$lib/api/client.svelte';
+	import { egoEdges, visibilityCounts, type EgoEdge } from '$lib/domain/network';
+	import { aliases } from '$lib/state/aliases.svelte';
 	import { graphChannelCount, graphNodeCount } from '$lib/state/graph.svelte';
-	import { nodeInfo } from '$lib/state/node.svelte';
+	import { channels, nodeInfo } from '$lib/state/node.svelte';
 	import { prefs } from '$lib/state/prefs.svelte';
 	import { describeError } from '$lib/state/resource.svelte';
 	import { relativeTime, truncateId } from '$lib/utils/format';
@@ -22,7 +25,28 @@
 	$effect(() => {
 		if (graphNodeCount.isEmpty && !graphNodeCount.loading) void graphNodeCount.refresh();
 		if (graphChannelCount.isEmpty && !graphChannelCount.loading) void graphChannelCount.refresh();
+		if (channels.isEmpty && !channels.loading) void channels.refresh();
+		if (nodeInfo.isEmpty && !nodeInfo.loading) void nodeInfo.refresh();
 	});
+
+	const edges = $derived(egoEdges(channels.data ?? []));
+	const ours = $derived(visibilityCounts(edges));
+
+	function edgesTo(peerId: string): EgoEdge[] {
+		return edges.filter((edge) => edge.peerId.toLowerCase() === peerId.toLowerCase());
+	}
+
+	function privateResult(peerId: string, known: EgoEdge[]): Result {
+		return {
+			type: 'private channel',
+			title: aliases.get(peerId),
+			sub: 'Known only to this node. Not in the public gossip graph.',
+			facts: known.map((edge) => ({
+				k: edge.scid,
+				v: prefs.withUnit(edge.capacitySats)
+			}))
+		};
+	}
 
 	const counter = (r: { data?: number; loading: boolean; error: string | null }) =>
 		r.data !== undefined ? r.data.toLocaleString('en-US') : r.error ? '—' : '…';
@@ -67,7 +91,12 @@
 					]
 				};
 			} else if (/^0[23][0-9a-f]{64}$/i.test(q)) {
-				const res = await api.graphGetNode({ nodeId: q.toLowerCase() });
+				const id = q.toLowerCase();
+				const known = edgesTo(id);
+				if (known.length && known.every((edge) => edge.visibility === 'private')) {
+					return (result = privateResult(id, known));
+				}
+				const res = await api.graphGetNode({ nodeId: id });
 				const n = res.node;
 				if (!n) return (result = notFound());
 				const ann = n.announcementInfo;
@@ -119,12 +148,33 @@
 	<div class="stats">
 		<StatCard big label="Known nodes" value={counter(graphNodeCount)} />
 		<StatCard big label="Known channels" value={counter(graphChannelCount)} />
+		<StatCard big label="Our public" value={String(ours.public)} />
+		<StatCard big label="Our private" value={String(ours.private)} />
 		<StatCard
 			big
 			label="Last RGS sync"
 			value={relativeTime(nodeInfo.data?.latestRgsSnapshotTimestamp)}
 		/>
 	</div>
+	<Card padding="8px 12px 16px">
+		<div class="legend">
+			<span><i class="swatch public"></i> Public · announced</span>
+			<span><i class="swatch private"></i> Private · internal</span>
+		</div>
+		{#if edges.length}
+			<NetworkGraph
+				selfLabel={nodeInfo.data?.nodeAlias?.trim() || 'This node'}
+				{edges}
+				label={(id) => aliases.get(id)}
+				onselect={(id) => {
+					query = id;
+					void search();
+				}}
+			/>
+		{:else}
+			<div class="empty">{channels.loading ? 'Loading channels…' : 'No channels yet.'}</div>
+		{/if}
+	</Card>
 	<Card padding="16px 20px">
 		<div class="search">
 			<Input
@@ -188,5 +238,29 @@
 		grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
 		gap: 8px;
 		margin-top: 14px;
+	}
+	.legend {
+		display: flex;
+		gap: 16px;
+		padding: 8px 8px 0;
+		font-size: 12px;
+		color: var(--muted);
+	}
+	.swatch {
+		display: inline-block;
+		width: 18px;
+		height: 0;
+		border-top: 2px solid var(--green);
+		margin-right: 6px;
+		vertical-align: middle;
+	}
+	.swatch.private {
+		border-top-color: var(--amber);
+		border-top-style: dashed;
+	}
+	.empty {
+		padding: 28px 12px;
+		color: var(--muted);
+		font-size: 13px;
 	}
 </style>
