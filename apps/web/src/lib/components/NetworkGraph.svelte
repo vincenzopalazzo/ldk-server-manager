@@ -1,65 +1,88 @@
 <script lang="ts">
-	import { placePeers, type EgoEdge } from '$lib/domain/network';
+	import type { GraphAction, Scene, SceneNode } from '$lib/domain/network';
 
-	let {
-		selfLabel,
-		edges,
-		label,
-		onselect
-	}: {
-		selfLabel: string;
-		edges: EgoEdge[];
-		label: (id: string) => string;
-		onselect?: (id: string) => void;
-	} = $props();
+	let { scene, onaction }: { scene: Scene; onaction: (action: GraphAction) => void } = $props();
 
-	const cx = 320;
-	const cy = 168;
-	const peers = $derived(placePeers(edges, cx, cy, edges.length === 1 ? 108 : 124));
-	const at = $derived(new Map(peers.map((peer) => [peer.id, peer])));
+	function fire(action: GraphAction, event: MouseEvent | KeyboardEvent) {
+		event.stopPropagation();
+		onaction(action);
+	}
 
-	function edgeKey(edge: EgoEdge, index: number): string {
-		return `${edge.peerId}:${edge.scid}:${index}`;
+	function onkey(action: GraphAction, event: KeyboardEvent) {
+		if (event.key === 'Enter' || event.key === ' ') fire(action, event);
+	}
+
+	function nodeClass(node: SceneNode): string {
+		return `node ${node.kind}${node.visibility === 'private' ? ' private' : ''}`;
+	}
+
+	function actionFor(node: SceneNode): GraphAction | null {
+		if ((node.kind === 'peer' || node.kind === 'far') && node.nodeId) {
+			return { type: 'lookup', nodeId: node.nodeId };
+		}
+		if (node.kind === 'unloaded' && node.ownerId)
+			return { type: 'load-edges', nodeId: node.ownerId };
+		if (node.kind === 'ghost' && node.ownerId && node.scid !== undefined) {
+			return { type: 'resolve', ownerId: node.ownerId, scid: node.scid };
+		}
+		if (node.kind === 'more' && node.ownerId) return { type: 'more', ownerId: node.ownerId };
+		return null;
 	}
 </script>
 
 <svg
 	class="graph"
-	viewBox="0 0 640 336"
+	viewBox="0 0 {scene.width} {scene.height}"
 	role="img"
-	aria-label="Our channels. Solid lines are public, dashed lines are private."
+	aria-label="Our channels, and any friend edges you have opened. A plus is not loaded yet."
 >
-	{#each edges as edge, i (edgeKey(edge, i))}
-		{@const peer = at.get(edge.peerId)}
-		{#if peer}
-			<line
-				x1={cx}
-				y1={cy}
-				x2={peer.x}
-				y2={peer.y}
-				class="edge"
-				class:private={edge.visibility === 'private'}
-			/>
-		{/if}
+	{#each scene.edges as edge (edge.key)}
+		<line
+			x1={edge.x1}
+			y1={edge.y1}
+			x2={edge.x2}
+			y2={edge.y2}
+			class="edge"
+			class:private={edge.kind === 'private'}
+			class:unloaded={edge.kind === 'unloaded'}
+		/>
 	{/each}
 
-	<g class="self">
-		<circle {cx} {cy} r="28" />
-		<text x={cx} y={cy + 46} text-anchor="middle">{selfLabel}</text>
-	</g>
+	{#snippet body(node: SceneNode)}
+		<title>{node.title}</title>
+		{#if node.kind === 'self'}
+			<circle cx={node.x} cy={node.y} r="28" />
+			<text class="name" x={node.x} y={node.y + 46} text-anchor="middle">{node.label}</text>
+		{:else if node.kind === 'peer' || node.kind === 'far'}
+			<circle cx={node.x} cy={node.y} r={node.kind === 'peer' ? 16 : 13} />
+			<text class="name" x={node.x} y={node.y + 28} text-anchor="middle">{node.label}</text>
+		{:else if node.kind === 'ghost'}
+			<circle cx={node.x} cy={node.y} r="11" />
+		{:else}
+			<circle cx={node.x} cy={node.y} r="11" />
+			<text class="mark" x={node.x} y={node.y} text-anchor="middle" dominant-baseline="central"
+				>{node.label}</text
+			>
+		{/if}
+	{/snippet}
 
-	{#each peers as peer (peer.id)}
-		<g
-			class="peer"
-			class:private={peer.visibility === 'private'}
-			role="button"
-			tabindex="0"
-			onclick={() => onselect?.(peer.id)}
-			onkeydown={(e) => e.key === 'Enter' && onselect?.(peer.id)}
-		>
-			<circle cx={peer.x} cy={peer.y} r="16" />
-			<text x={peer.x} y={peer.y + 30} text-anchor="middle">{label(peer.id)}</text>
-		</g>
+	{#each scene.nodes as node (node.key)}
+		{@const action = actionFor(node)}
+		{#if action}
+			<g
+				class={nodeClass(node)}
+				role="button"
+				tabindex="0"
+				onclick={(event) => fire(action, event)}
+				onkeydown={(event) => onkey(action, event)}
+			>
+				{@render body(node)}
+			</g>
+		{:else}
+			<g class={nodeClass(node)}>
+				{@render body(node)}
+			</g>
+		{/if}
 	{/each}
 </svg>
 
@@ -77,28 +100,54 @@
 		stroke: var(--amber);
 		stroke-dasharray: 5 4;
 	}
-	.self circle {
+	.edge.unloaded {
+		stroke: var(--muted);
+		stroke-width: 1.5;
+		stroke-dasharray: 3 4;
+	}
+	.node.self circle {
 		fill: var(--ink);
 	}
-	.self text,
-	.peer text {
+	.name {
 		fill: var(--muted);
 		font-size: 11px;
 		font-family: var(--font-sans);
 	}
-	.self text {
+	.node.self .name {
 		fill: var(--ink);
 		font-weight: 600;
 	}
-	.peer circle {
+	.node.peer circle,
+	.node.far circle {
 		fill: var(--greenbg);
 		stroke: var(--green);
 		stroke-width: 2;
 		cursor: pointer;
 	}
-	.peer.private circle {
+	.node.private circle {
 		fill: var(--amberbg);
 		stroke: var(--amber);
 		stroke-dasharray: 4 3;
+	}
+	.node.ghost circle,
+	.node.unloaded circle,
+	.node.more circle,
+	.node.empty circle {
+		fill: var(--card, var(--soft));
+		stroke: var(--muted);
+		stroke-width: 1.5;
+		stroke-dasharray: 3 3;
+	}
+	.node.ghost circle,
+	.node.unloaded circle,
+	.node.more circle {
+		cursor: pointer;
+	}
+	.mark {
+		fill: var(--muted);
+		font-size: 10px;
+		font-family: var(--font-sans);
+		font-weight: 600;
+		pointer-events: none;
 	}
 </style>
